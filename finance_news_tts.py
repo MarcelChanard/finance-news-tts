@@ -1,17 +1,20 @@
 """
-Finance News TTS — Daily Podcast Briefing
+Finance News TTS - Daily Podcast Briefing
 ==========================================
 Fetches top finance headlines from RSS feeds, writes a two-host podcast
 script, and converts it to a smooth MP3 using Microsoft Edge TTS
-(neural voices — 100% free, no API key required).
+(neural voices - 100% free, no API key required).
 
 Dependencies:
-    pip install edge-tts feedparser requests pydub
+    pip install edge-tts feedparser requests
 
     Also requires ffmpeg on PATH for audio merging:
     - Windows : winget install ffmpeg  (or choco install ffmpeg)
     - macOS   : brew install ffmpeg
     - Linux   : sudo apt install ffmpeg
+
+    Note: pydub is NOT used - merging is done via ffmpeg directly,
+    which fixes the Python 3.13 pyaudiooop incompatibility.
 
 Usage:
     python finance_news_tts.py
@@ -27,10 +30,11 @@ import os
 import re
 import datetime
 import tempfile
+import subprocess
+import shutil
 
 import feedparser
 import edge_tts
-from pydub import AudioSegment
 
 # CONFIG
 MAX_STORIES = 6
@@ -113,7 +117,7 @@ def build_podcast_script(headlines):
 
     script.append((VOICE_A,
         "And that wraps up today's finance briefing. "
-        "This is not financial advice — always do your own research."))
+        "This is not financial advice - always do your own research."))
     script.append((VOICE_B,
         "Have a productive trading day, and we'll be back tomorrow morning. Take care."))
 
@@ -138,17 +142,43 @@ async def synthesise_all(script, tmp_dir):
     return paths
 
 
-# 4. MERGE
+# 4. MERGE via ffmpeg (Python 3.13 safe - no pydub)
 
-def merge_segments(paths, output_path, pause_ms=600):
-    silence  = AudioSegment.silent(duration=pause_ms)
-    combined = AudioSegment.empty()
-    for i, path in enumerate(paths):
-        combined += AudioSegment.from_mp3(path)
-        if i < len(paths) - 1:
-            combined += silence
-    combined.export(output_path, format="mp3", bitrate="128k")
-    print(f"[OK]   Saved: {output_path}  ({len(combined)/1000:.1f}s)")
+def _check_ffmpeg():
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError(
+            "ffmpeg not found on PATH.\n"
+            "  Windows : winget install ffmpeg\n"
+            "  macOS   : brew install ffmpeg\n"
+            "  Linux   : sudo apt install ffmpeg"
+        )
+
+
+def merge_segments(paths, output_path, pause_sec=0.6):
+    _check_ffmpeg()
+    tmp_dir     = os.path.dirname(paths[0])
+    list_path   = os.path.join(tmp_dir, "concat_list.txt")
+    silence_path = os.path.join(tmp_dir, "silence.mp3")
+
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+         "-t", str(pause_sec), "-q:a", "9", silence_path],
+        check=True, capture_output=True
+    )
+
+    with open(list_path, "w") as f:
+        for i, path in enumerate(paths):
+            f.write(f"file '{path}'\n")
+            if i < len(paths) - 1:
+                f.write(f"file '{silence_path}'\n")
+
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0",
+         "-i", list_path, "-c", "copy", output_path],
+        check=True, capture_output=True
+    )
+    size_kb = os.path.getsize(output_path) // 1024
+    print(f"[OK]   Saved: {output_path}  ({size_kb} KB)")
 
 
 # 5. MAIN
@@ -160,8 +190,8 @@ def main():
     print("=" * 60)
     print("  Finance News Podcast - Daily Briefing")
     print(f"  Date   : {today_str}")
-    print(f"  Voice A: {VOICE_A}  (Host A)")
-    print(f"  Voice B: {VOICE_B}  (Host B)")
+    print(f"  Host A : {VOICE_A}")
+    print(f"  Host B : {VOICE_B}")
     print("=" * 60)
 
     print("\n[1/4] Fetching headlines ...")
@@ -181,10 +211,11 @@ def main():
     print("\n[3/4] Running Edge TTS (neural voices) ...")
     with tempfile.TemporaryDirectory() as tmp_dir:
         paths = asyncio.run(synthesise_all(script, tmp_dir))
-        print("\n[4/4] Merging audio ...")
+        print("\n[4/4] Merging audio via ffmpeg ...")
         merge_segments(paths, output_file)
 
-    print(f"\nPodcast ready: {output_file}")
+    size_kb = os.path.getsize(output_file) // 1024
+    print(f"\nPodcast ready: {output_file}  ({size_kb} KB)")
 
 
 if __name__ == "__main__":
